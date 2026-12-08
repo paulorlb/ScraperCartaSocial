@@ -1,6 +1,6 @@
 """Read machine-specific data paths without loading or exposing credentials."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
 
@@ -9,10 +9,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 @dataclass(frozen=True)
 class Settings:
-    """Resolved external data root and configured inputs for one machine."""
+    """Resolved external data root, configured inputs, and reference datasets."""
 
     data_root: Path
     inputs: dict
+    reference: dict = field(default_factory=dict)
 
 
 def load_settings(config_path=None, project_root=PROJECT_ROOT):
@@ -23,7 +24,10 @@ def load_settings(config_path=None, project_root=PROJECT_ROOT):
         project_root: Repository path, used to reject data stored inside it.
 
     Returns:
-        Settings: External data root and input paths or worksheet names.
+        Settings: External data root, input paths or worksheet names, and
+            reference datasets (municipalities, postal_codes). Reference
+            paths may lie outside the data root, e.g. in a shared GIS library;
+            relative ones resolve from the data root. Empty paths become None.
 
     Raises:
         FileNotFoundError: Configuration is absent; copy config.example.toml first.
@@ -70,4 +74,13 @@ def load_settings(config_path=None, project_root=PROJECT_ROOT):
     for name in ["services", "equipment_urls"]:
         if inputs[name] is None:
             raise ValueError(f"Set the required input path inputs.{name}.")
-    return Settings(data_root=root, inputs=inputs)
+    reference = {}
+    for name in ["municipalities", "postal_codes"]:
+        value = config.get("reference", {}).get(name, "")
+        if not isinstance(value, str):
+            raise ValueError(f"reference.{name} must be a path string.")
+        candidate = Path(value.strip()).expanduser() if value.strip() else None
+        if candidate is not None and not candidate.is_absolute():
+            candidate = root / candidate
+        reference[name] = candidate.resolve() if candidate is not None else None
+    return Settings(data_root=root, inputs=inputs, reference=reference)

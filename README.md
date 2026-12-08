@@ -79,7 +79,16 @@ Set input paths in `[inputs]`; they resolve relative to `data_root`:
 | `address_sheet` | Equipment-address worksheet name for workbook mode |
 
 Leave optional paths empty to disable them. The configured files must be inside
-the external data root. Restart the notebook kernel after changing configuration
+the external data root.
+
+Spatial validation in notebook 02 reads two read-only reference datasets from
+`[reference]`. They may stay in a shared GIS library outside the data root:
+
+```toml
+[reference]
+municipalities = "E:/path/to/Continente_CAOP2024_1.gpkg"   # CAOP, layer cont_municipios
+postal_codes = "E:/path/to/todos_cp.txt"                    # CTT postal-code table
+``` Restart the notebook kernel after changing configuration
 so that imported paths and function defaults are refreshed.
 
 ## Credentials
@@ -124,7 +133,8 @@ worksheet names from configuration.
 Current processed outputs:
 
 - `carta_social_services.csv`: complete configured service table.
-- `carta_social_service_locations.gpkg`: valid point features, layer `service_locations`.
+- `carta_social_service_locations.gpkg`: every service record, layer `service_locations`;
+  a point where `point_valid = 1`, empty geometry and a `point_issue` otherwise.
 - `carta_social_dataset_metadata.json`: category counts and spatial coverage.
 
 All outputs are written under the external data root. The
@@ -145,14 +155,32 @@ holding the HTML pages, parsed JSON, per-ID request state, and a
   `equipment_urls.csv` in `interim/scraping/<snapshot_id>/` from the stored
   JSON or by re-parsing the stored HTML. Rebuilding never changes the snapshot.
 - `inspect_source`: inspect the selected snapshot's tables or the configured inputs.
+- `collect_portal_coordinates`: also request each equipment's "Ver no mapa" page
+  and keep the portal's coordinates when available (`maps/` in the snapshot,
+  exported to `portal_coordinates.csv`). With `"none"`, it adds maps to an
+  existing snapshot; it can be repeated, retrying only failed pages.
 
 To process a snapshot in notebooks 02 and 03, point `inputs.services` and
 `inputs.equipment_urls` to that snapshot's tables in `interim/scraping/`.
 
 New geocoding requests require `provider = "google"` or `"nominatim"` in
 notebook 02. Requests have an initial budget of five per execution. Matching
-coordinates are reused by ID and address. Errors and unresolved locations
-remain explicit; changing the selection does not automatically request coordinates.
+coordinates are reused by ID and address; `match_on = "id"` also reuses an
+earlier coordinate of the same ID whose address changed, so only equipment
+without coordinates uses the API. Errors and unresolved locations remain
+explicit; changing the selection does not automatically request coordinates.
+
+Portal coordinates found next to the configured services table are validated
+and used as a fallback before any API request (`portal_priority = "fallback"`),
+or in preference to cached coordinates (`"first"`).
+
+Every point is then checked against the municipality declared by its postal
+code (CTT table and CAOP). Doubtful cases go to `interim/geocoding_review.xlsx`
+for manual review (`accept`, `correct` with manual coordinates, or `reject`);
+decisions are reapplied on later runs. An earlier coordinate reused by ID that
+fails validation is first geocoded again with the current address, within
+`max_requests`. Notebook 03 keeps every record and
+flags it with `point_valid` (1/0) and, for 0, the reason in `point_issue`.
 
 Review the source portal's terms before collection. The public Nominatim
 service has a [specific usage policy](https://operations.osmfoundation.org/policies/nominatim/),

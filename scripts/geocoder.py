@@ -12,7 +12,10 @@ import requests
 from .utils import INTERIM, write_json
 
 COORD_COLUMNS = ["equipment_id", "address", "lat", "lon", "raw_addr",
-                 "provider", "status", "precision"]
+                 "provider", "status", "precision", "cache_match"]
+MATCH_MODES = ("id_and_address", "id")
+PORTAL_PRIORITIES = ("fallback", "first")
+PORTAL_PROVIDER = "cartasocial"
 
 
 def _address_key(value):
@@ -72,11 +75,58 @@ def load_coordinate_cache(paths):
     return pd.concat(frames, ignore_index=True).drop_duplicates("equipment_id", keep="first")
 
 
+def load_portal_coordinates(path):
+    """Read coordinates collected from the portal's "Ver no mapa" pages.
+
+    Args:
+        path: portal_coordinates.csv written by scripts.scraper.
+
+    Returns:
+        pandas.DataFrame: equipment_id (string), lat, and lon for valid pairs,
+            one row per equipment. Missing files give an empty table.
+    """
+    path = Path(path)
+    if not path.exists():
+        return pd.DataFrame(columns=["equipment_id", "lat", "lon"])
+    frame = pd.read_csv(path, dtype={"equipment_id": "string"})
+    for column in ["lat", "lon"]:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    valid = frame["lat"].between(-90, 90) & frame["lon"].between(-180, 180)
+    frame = frame.loc[valid, ["equipment_id", "lat", "lon"]]
+    return frame.drop_duplicates("equipment_id", keep="first").reset_index(drop=True)
+
+
+def replace_located(coordinates, retry):
+    """Replace coordinate rows with re-geocoded results that found a point.
+
+    Args:
+        coordinates: One row per equipment ID, e.g. validated results.
+        retry: Results for a subset of the same IDs, e.g. a second
+            geocode_addresses call with the current addresses.
+
+    Returns:
+        pandas.DataFrame: coordinates in their original order, where each
+            equipment with a retry row of status ok takes that row; other
+            rows, including unsuccessful retries, are unchanged.
+    """
+    located = {str(record["equipment_id"]): record
+               for record in retry.to_dict("records") if record.get("status") == "ok"}
+    rows = [located.get(str(record["equipment_id"]), record) for record in coordinates.to_dict("records")]
+    columns = list(coordinates.columns) + [c for c in retry.columns if c not in coordinates.columns]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _is_located(record):
+    """Return whether a cached record holds a usable coordinate pair."""
+    return record.get("status") == "ok" and not pd.isna(record.get("lat")) and not pd.isna(record.get("lon"))
+
+
 def geocode_addresses(addresses, cached=None, provider=None, api_key=None,
                       nominatim_url="http://localhost:8080", delay=1.1,
                       max_requests=5, cache_path=INTERIM / "geocoding_cache.json",
                       user_agent="CartaSocialPipeline/1.0",
-                      nominatim_username=None, nominatim_password=None):
+                      nominatim_username=None, nominatim_password=None,
+                      match_on="id_and_address", portal=None, portal_priority="fallback"):
     """Reuse matching coordinates and optionally query a geocoding provider.
 
     Args:
@@ -91,18 +141,39 @@ def geocode_addresses(addresses, cached=None, provider=None, api_key=None,
         user_agent: HTTP application identifier, optionally supplied from .env.
         nominatim_username: Optional username for private-instance HTTP Basic auth.
         nominatim_password: Optional matching password, never persisted in results.
+        match_on: "id_and_address" reuses a cached result only when the
+            equipment ID and normalized address both match. "id" also reuses
+            any located result of the same equipment ID whose address differs,
+            e.g. coordinates from an earlier collection, so that only
+            equipment without coordinates is sent to the provider.
+        portal: Optional coordinates from the portal map pages (equipment_id,
+            lat, lon), e.g. load_portal_coordinates filtered to points that
+            passed validation. They are matched by equipment ID.
+        portal_priority: "fallback" uses a portal point when no cached result
+            matches the ID and address, ahead of ID-only reuse and of any
+            provider request; "first" prefers it over all cached results.
 
     Returns:
         pandas.DataFrame: One row per ID with status ok, pending, not_found,
             missing_address, or error. Coordinates remain estimates.
+            cache_match is "id_and_address", "id", or "portal" for reused
+            results and missing for new or unresolved ones; portal points have
+            provider "cartasocial". A reused "id" row keeps the
+            current address, while its coordinates and raw_addr belong to the
+            earlier address.
 
     Notes:
-        Cache reuse requires matching IDs and addresses. Transient failures
-        are retried on later runs. There is no automatic postal-centroid
-        fallback or switch to a paid provider.
+        A located result for the same ID and address takes precedence over an
+        ID-only match. Saved results from cache_path take precedence over the
+        imported cache. Transient failures are retried on later runs. There is
+        no automatic postal-centroid fallback or switch to a paid provider.
     """
     if provider not in (None, "google", "nominatim"):
         raise ValueError("provider must be None, 'google', or 'nominatim'.")
+    if match_on not in MATCH_MODES:
+        raise ValueError("match_on must be 'id_and_address' or 'id'.")
+    if portal_priority not in PORTAL_PRIORITIES:
+        raise ValueError("portal_priority must be 'fallback' or 'first'.")
     if max_requests < 0 or delay < 0:
         raise ValueError("Request limit and delay must be non-negative.")
     if addresses["equipment_id"].astype(str).duplicated().any():
@@ -115,16 +186,26 @@ def geocode_addresses(addresses, cached=None, provider=None, api_key=None,
         raise ValueError("This project requires a delay of at least 1.1 seconds for public Nominatim.")
     cache_path = Path(cache_path)
     saved = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else []
-    lookup = {}
+    lookup, located_by_id = {}, {}
     if cached is not None:
         for record in cached.to_dict("records"):
             lookup[(str(record["equipment_id"]), _address_key(record["address"]))] = record
-    # New results override imported caches only for a matching address.
+            if _is_located(record):
+                located_by_id.setdefault(str(record["equipment_id"]), record)
+    # New results override imported caches only for a matching address;
+    # for ID-only reuse, the latest saved located result wins.
     for record in saved:
         reusable = record["status"] == "ok"
         same_provider = provider is None or record.get("provider") == provider
         if reusable or (record["status"] == "not_found" and same_provider):
             lookup[(str(record["equipment_id"]), _address_key(record["address"]))] = record
+        if _is_located(record):
+            located_by_id[str(record["equipment_id"])] = record
+    portal_by_id = {}
+    if portal is not None:
+        for record in portal.to_dict("records"):
+            if not pd.isna(record["lat"]) and not pd.isna(record["lon"]):
+                portal_by_id.setdefault(str(record["equipment_id"]), record)
     google = None
     output = []
     requests_used = 0
@@ -135,12 +216,30 @@ def geocode_addresses(addresses, cached=None, provider=None, api_key=None,
         for _, row in addresses.iterrows():
             identifier, address = str(row["equipment_id"]), row["address"]
             key = (identifier, _address_key(address))
-            if key in lookup:
-                output.append(lookup[key])
+            exact = lookup.get(key)
+            portal_point = portal_by_id.get(identifier)
+            portal_record = None if portal_point is None else {
+                "equipment_id": identifier, "address": address, "lat": float(portal_point["lat"]),
+                "lon": float(portal_point["lon"]), "raw_addr": None, "provider": PORTAL_PROVIDER,
+                "status": "ok", "precision": "unknown", "cache_match": "portal"}
+            if portal_record is not None and portal_priority == "first":
+                output.append(portal_record)
+                continue
+            if exact is not None and _is_located(exact):
+                output.append({**exact, "cache_match": "id_and_address"})
+                continue
+            if portal_record is not None:
+                output.append(portal_record)
+                continue
+            if match_on == "id" and identifier in located_by_id:
+                output.append({**located_by_id[identifier], "address": address, "cache_match": "id"})
+                continue
+            if exact is not None:
+                output.append({**exact, "cache_match": "id_and_address"})
                 continue
             record = {"equipment_id": identifier, "address": address, "lat": None,
                       "lon": None, "raw_addr": None, "provider": provider,
-                      "status": "pending", "precision": "unknown"}
+                      "status": "pending", "precision": "unknown", "cache_match": None}
             if not address or not row["street"]:
                 record["status"] = "missing_address"
             elif provider is not None and requests_used < max_requests:

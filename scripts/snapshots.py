@@ -122,10 +122,10 @@ def list_snapshots(root=SNAPSHOT_ROOT, export_root=EXPORT_ROOT):
 
     Returns:
         pandas.DataFrame: snapshot_id, status, created_at, finished_at, first_id,
-            last_id, ok, no_data, error, and csv_built.
+            last_id, ok, no_data, restricted, error, and csv_built.
     """
     columns = ["snapshot_id", "status", "created_at", "finished_at", "first_id",
-               "last_id", "ok", "no_data", "error", "csv_built"]
+               "last_id", "ok", "no_data", "restricted", "error", "csv_built"]
     rows = []
     for path in _snapshot_dirs(root):
         manifest = read_manifest(path)
@@ -137,7 +137,7 @@ def list_snapshots(root=SNAPSHOT_ROOT, export_root=EXPORT_ROOT):
             "finished_at": manifest.get("finished_at"),
             "first_id": parameters.get("first_id"), "last_id": parameters.get("last_id"),
             "ok": counts.get("ok", 0), "no_data": counts.get("no_data", 0),
-            "error": counts.get("error", 0),
+            "restricted": counts.get("restricted", 0), "error": counts.get("error", 0),
             "csv_built": (export_dir_for(path, export_root) / "equipments.csv").is_file(),
         })
     return pd.DataFrame(rows, columns=columns)

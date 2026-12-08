@@ -12,3 +12,9 @@ coordinate_cache = ""
 selection_workbook = ""
 service_sheet = "Services"
 address_sheet = "Equipment addresses"
+
+# Read-only reference datasets for spatial validation. They may live outside
+# data_root (absolute paths); relative paths resolve from data_root.
+[reference]
+municipalities = ""   # CAOP GeoPackage with layer cont_municipios
+postal_codes = ""     # CTT todos_cp.txt
